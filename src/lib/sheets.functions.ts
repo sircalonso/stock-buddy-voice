@@ -56,6 +56,13 @@ async function writeTab(tab: string, values: (string | number)[][]) {
   );
 }
 
+async function readTab(tab: string): Promise<(string | number)[][]> {
+  const data = (await sheetsFetch(
+    `/spreadsheets/${SPREADSHEET_ID}/values/${encodeURIComponent(tab)}!A2:D5000?valueRenderOption=UNFORMATTED_VALUE`,
+  )) as { values?: (string | number)[][] };
+  return data.values ?? [];
+}
+
 const PLATFORM_LABEL: Record<string, string> = {
   wallapop: "Wallapop",
   vinted: "Vinted",
@@ -132,5 +139,87 @@ export const syncSheet = createServerFn({ method: "POST" })
       moves: (sales ?? []).length,
       reserved: (reserved ?? []).length,
     };
+  });
+
+export const pullFromSheet = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    const { supabase, userId } = context;
+
+    let rows: (string | number)[][] = [];
+    try {
+      rows = await readTab(STOCK_TAB);
+    } catch (err) {
+      console.warn("[sheets] No se pudo leer la hoja:", err);
+      return { updated: 0, inserted: 0 };
+    }
+
+    if (!rows || rows.length === 0) return { updated: 0, inserted: 0 };
+
+    const { data: dbProducts, error } = await supabase
+      .from("products")
+      .select("id,name,quantity,price");
+    if (error) throw error;
+
+    const normalize = (v: string) =>
+      v
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .trim();
+
+    const byName = new Map((dbProducts ?? []).map((p) => [normalize(p.name), p]));
+
+    let updated = 0;
+    let inserted = 0;
+
+    for (const row of rows) {
+      if (!row || !row[0]) continue;
+      const rawName = String(row[0]).trim();
+      if (!rawName) continue;
+
+      // Columna B: Cantidad
+      const rawQty = row[1] != null ? Number(String(row[1]).replace(/[^\d-]/g, "")) : 0;
+      const quantity = Number.isFinite(rawQty) ? Math.max(0, Math.round(rawQty)) : 0;
+
+      // Columna C: Precio (respeta decimales con coma o punto)
+      let price: number | null = null;
+      if (row[2] != null && String(row[2]).trim() !== "") {
+        if (typeof row[2] === "number") {
+          price = Math.round(row[2] * 100) / 100;
+        } else {
+          const cleanPrice = String(row[2]).replace(/[^\d.,-]/g, "").replace(",", ".");
+          const numPrice = Number(cleanPrice);
+          if (Number.isFinite(numPrice)) {
+            price = Math.round(numPrice * 100) / 100;
+          }
+        }
+      }
+
+      const existing = byName.get(normalize(rawName));
+      if (existing) {
+        const qtyDiff = existing.quantity !== quantity;
+        const currentPrice = existing.price != null ? Number(existing.price) : null;
+        const priceDiff = currentPrice !== price;
+
+        if (qtyDiff || priceDiff) {
+          await supabase
+            .from("products")
+            .update({ quantity, price, updated_at: new Date().toISOString() })
+            .eq("id", existing.id);
+          updated++;
+        }
+      } else {
+        await supabase.from("products").insert({
+          user_id: userId,
+          name: rawName,
+          quantity,
+          price,
+        });
+        inserted++;
+      }
+    }
+
+    return { updated, inserted };
   });
 

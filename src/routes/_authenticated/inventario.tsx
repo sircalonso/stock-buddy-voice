@@ -12,6 +12,7 @@ import {
   Mic,
   Package,
   Plus,
+  RefreshCw,
   Search,
   Square,
   Trash2,
@@ -24,7 +25,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { startRecording } from "@/lib/recorder";
 import { askNotificationPermission, initNotifications, pushNotification } from "@/lib/notify";
 import { interpretVoice, type VoiceAction } from "@/lib/voice.functions";
-import { syncSheet } from "@/lib/sheets.functions";
+import { pullFromSheet, syncSheet } from "@/lib/sheets.functions";
 import { writeFbaCache, type Reservation } from "./envio-fba";
 
 
@@ -96,15 +97,29 @@ function parseList(text: string) {
   for (const line of text.split(/\r?\n/)) {
     const clean = line.trim();
     if (!clean) continue;
-    const parts = clean.split(/\s*[,;\t|]\s*|\s{2,}/).filter(Boolean);
+    let parts: string[];
+    if (clean.includes("\t")) {
+      parts = clean.split("\t").map((p) => p.trim()).filter(Boolean);
+    } else if (clean.includes(";")) {
+      parts = clean.split(";").map((p) => p.trim()).filter(Boolean);
+    } else if (clean.includes("|")) {
+      parts = clean.split("|").map((p) => p.trim()).filter(Boolean);
+    } else {
+      const normalized = clean.replace(/(\d+),(\d+)/g, (_m, g1, g2) => `${g1}.${g2}`);
+      parts = normalized.split(/\s*,\s*|\s{2,}/).map((p) => p.trim()).filter(Boolean);
+    }
+
     let name = parts[0] ?? clean;
     let quantity = 1;
     let price: number | null = null;
 
-    const numbers = parts.slice(1).map((p) => Number(p.replace(/[^\d.,-]/g, "").replace(",", ".")));
+    const numbers = parts.slice(1).map((p) => {
+      const numStr = p.replace(/[^\d.,-]/g, "").replace(",", ".");
+      return Number(numStr);
+    });
     const valid = numbers.filter((n) => Number.isFinite(n));
     if (valid.length >= 1) quantity = Math.max(0, Math.round(valid[0]!));
-    if (valid.length >= 2) price = valid[1]!;
+    if (valid.length >= 2) price = Math.round(valid[1]! * 100) / 100;
 
     // "3 camisetas" o "camisetas x3"
     if (parts.length === 1) {
@@ -148,7 +163,9 @@ function Index() {
   const [importing, setImporting] = useState(false);
   const [importDone, setImportDone] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
-  const [sheetState, setSheetState] = useState<"idle" | "saving" | "ok" | "error">("idle");
+  const [sheetState, setSheetState] = useState<
+    "idle" | "saving" | "syncing" | "pulled" | "ok" | "error"
+  >("idle");
 
   const productsQuery = useQuery({
     queryKey: ["products"],
@@ -244,6 +261,51 @@ function Index() {
       setSheetState("error");
     }
   }, []);
+
+  // Descarga cambios desde Google Sheets hacia la app (sincronización recíproca)
+  const pullFromGoogleSheet = useCallback(
+    async (showFeedback = false) => {
+      if (showFeedback) setSheetState("syncing");
+      try {
+        const res = await pullFromSheet();
+        if (res.updated > 0 || res.inserted > 0) {
+          await queryClient.invalidateQueries({ queryKey: ["products"] });
+          setSheetState("pulled");
+          setTimeout(() => setSheetState("ok"), 3000);
+        } else if (showFeedback) {
+          setSheetState("ok");
+        }
+      } catch (err) {
+        console.error(err);
+        if (showFeedback) setSheetState("error");
+      }
+    },
+    [queryClient],
+  );
+
+  // Sincronización automática periódica y al volver a la app
+  useEffect(() => {
+    void pullFromGoogleSheet(false);
+
+    const onFocus = () => {
+      void pullFromGoogleSheet(false);
+    };
+    window.addEventListener("focus", onFocus);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") onFocus();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    const timer = setInterval(() => {
+      void pullFromGoogleSheet(false);
+    }, 30000);
+
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+      clearInterval(timer);
+    };
+  }, [pullFromGoogleSheet]);
 
   const createAlert = useCallback(
     async (product: { id: string; name: string }, kind: Alert["kind"], dueAt: Date) => {
@@ -563,18 +625,29 @@ function Index() {
         </div>
       </header>
 
-      {sheetState !== "idle" && (
-        <p className="-mt-3 text-xs text-muted-foreground">
-          {sheetState === "saving" && "Guardando también en tu hoja de Google…"}
-          {sheetState === "ok" && "Guardado también en tu hoja de Google."}
+      <div className="-mt-3 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+        <p className="truncate">
+          {sheetState === "saving" && "Guardando en tu hoja de Google…"}
+          {sheetState === "syncing" && "Sincronizando con Google Sheets…"}
+          {sheetState === "pulled" && "✓ Cambios de Google Sheets aplicados"}
+          {sheetState === "ok" && "Google Sheets sincronizado"}
           {sheetState === "error" && (
             <span className="text-destructive">
-              No he podido escribir en tu hoja de Google. Revisa que la cuenta conectada tenga
-              permiso de edición.
+              Error al conectar con Google Sheets
             </span>
           )}
+          {sheetState === "idle" && "Conectado a Google Sheets"}
         </p>
-      )}
+        <button
+          onClick={() => void pullFromGoogleSheet(true)}
+          disabled={sheetState === "syncing" || sheetState === "saving"}
+          title="Sincronizar cambios de Google Sheets ahora"
+          className="flex shrink-0 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground shadow-sm hover:bg-secondary/60 transition-colors disabled:opacity-50"
+        >
+          <RefreshCw className={`size-3 ${sheetState === "syncing" ? "animate-spin text-primary" : ""}`} />
+          <span>Sincronizar</span>
+        </button>
+      </div>
 
       {permission !== "granted" && (
         <button
