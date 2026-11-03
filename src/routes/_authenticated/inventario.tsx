@@ -26,7 +26,15 @@ import { startRecording } from "@/lib/recorder";
 import { askNotificationPermission, initNotifications, pushNotification } from "@/lib/notify";
 import { interpretVoice, type VoiceAction } from "@/lib/voice.functions";
 import { pullFromSheet, syncSheet } from "@/lib/sheets.functions";
-import { writeFbaCache, type Reservation } from "./envio-fba";
+import { readFbaCache, writeFbaCache, type Reservation } from "./envio-fba";
+import {
+  db,
+  flushOutbox,
+  isOnline,
+  readOutbox,
+  readProductsCache,
+  writeProductsCache,
+} from "@/lib/offline";
 
 
 export const Route = createFileRoute("/_authenticated/inventario")({
@@ -163,6 +171,8 @@ function Index() {
   const [importing, setImporting] = useState(false);
   const [importDone, setImportDone] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
+  const [online, setOnline] = useState(true);
+  const [pending, setPending] = useState(0);
   const [sheetState, setSheetState] = useState<
     "idle" | "saving" | "syncing" | "pulled" | "ok" | "error"
   >("idle");
@@ -175,8 +185,12 @@ function Index() {
         .select("id,name,quantity,price,updated_at")
         .order("name");
       if (err) throw err;
-      return (data ?? []) as Product[];
+      const rows = (data ?? []) as Product[];
+      writeProductsCache(rows);
+      return rows;
     },
+    initialData: () => readProductsCache<Product>(),
+    initialDataUpdatedAt: 0,
   });
 
   const alertsQuery = useQuery({
@@ -206,6 +220,8 @@ function Index() {
       writeFbaCache(rows);
       return rows;
     },
+    initialData: () => readFbaCache(),
+    initialDataUpdatedAt: 0,
   });
   const reservedCount = reservationsQuery.data?.length ?? 0;
 
@@ -239,6 +255,7 @@ function Index() {
           alert.id,
         );
       }
+      if (!isOnline()) return;
       await supabase
         .from("alerts")
         .update({ notified_at: new Date().toISOString() })
@@ -252,6 +269,8 @@ function Index() {
 
   // Copia el stock y los movimientos a la hoja de Google después de cada cambio.
   const pushToSheet = useCallback(async () => {
+    setPending(readOutbox().length);
+    if (!isOnline() || readOutbox().length > 0) return;
     setSheetState("saving");
     try {
       await syncSheet();
@@ -265,6 +284,8 @@ function Index() {
   // Descarga cambios desde Google Sheets hacia la app (sincronización recíproca)
   const pullFromGoogleSheet = useCallback(
     async (showFeedback = false) => {
+      // Sin internet, o con cambios del móvil aún sin subir, no se trae nada de la hoja.
+      if (!isOnline() || readOutbox().length > 0) return;
       if (showFeedback) setSheetState("syncing");
       try {
         const res = await pullFromSheet();
@@ -307,19 +328,81 @@ function Index() {
     };
   }, [pullFromGoogleSheet]);
 
+  // Al recuperar internet: sube lo hecho sin conexión y actualiza la hoja.
+  useEffect(() => {
+    const sync = async () => {
+      setOnline(isOnline());
+      setPending(readOutbox().length);
+      if (!isOnline()) return;
+      if (readOutbox().length > 0) {
+        setSheetState("saving");
+        await flushOutbox();
+        setPending(readOutbox().length);
+        if (readOutbox().length > 0) return;
+        await queryClient.invalidateQueries();
+        await pushToSheet();
+      }
+    };
+    void sync();
+    const goOffline = () => setOnline(false);
+    window.addEventListener("online", sync);
+    window.addEventListener("offline", goOffline);
+    return () => {
+      window.removeEventListener("online", sync);
+      window.removeEventListener("offline", goOffline);
+    };
+  }, [queryClient, pushToSheet]);
+
+  // Cambia el stock en pantalla y en el móvil al momento, haya o no conexión.
+  const patchProducts = useCallback(
+    (fn: (rows: Product[]) => Product[]) => {
+      const next = fn(queryClient.getQueryData<Product[]>(["products"]) ?? []);
+      queryClient.setQueryData(["products"], next);
+      writeProductsCache(next);
+    },
+    [queryClient],
+  );
+  const patchOne = useCallback(
+    (id: string, change: Partial<Product>) =>
+      patchProducts((rows) =>
+        rows.map((r) => (r.id === id ? { ...r, ...change, updated_at: new Date().toISOString() } : r)),
+      ),
+    [patchProducts],
+  );
+  const refresh = useCallback(async () => {
+    setPending(readOutbox().length);
+    if (!isOnline()) return;
+    await queryClient.invalidateQueries({ queryKey: ["products"] });
+    await queryClient.invalidateQueries({ queryKey: ["alerts"] });
+    await queryClient.invalidateQueries({ queryKey: ["sales"] });
+  }, [queryClient]);
+
   const createAlert = useCallback(
     async (product: { id: string; name: string }, kind: Alert["kind"], dueAt: Date) => {
-      await supabase.from("alerts").insert({
-        user_id: userId,
-        product_id: product.id,
-        product_name: product.name,
-        kind,
-        due_at: dueAt.toISOString(),
-        message:
-          kind === "delete"
-            ? `Te has quedado sin "${product.name}". Bórralo de Wallapop y de Vinted.`
-            : `Ha pasado una semana desde que vendiste "${product.name}". Vuelve a publicarlo.`,
+      const message =
+        kind === "delete"
+          ? `Te has quedado sin "${product.name}". Bórralo de Wallapop y de Vinted.`
+          : `Ha pasado una semana desde que vendiste "${product.name}". Vuelve a publicarlo.`;
+      const id = crypto.randomUUID();
+      const offline = !isOnline();
+      await db({
+        table: "alerts",
+        kind: "insert",
+        values: {
+          id,
+          user_id: userId,
+          product_id: product.id,
+          product_name: product.name,
+          kind,
+          due_at: dueAt.toISOString(),
+          message,
+          // Sin conexión el aviso de "sin stock" se lanza aquí mismo, al momento.
+          ...(offline && kind === "delete" ? { notified_at: new Date().toISOString() } : {}),
+        },
       });
+      if (offline && kind === "delete") {
+        void pushNotification("Sin stock: borra el anuncio", message, id);
+      }
     },
     [userId],
   );
@@ -338,26 +421,25 @@ function Index() {
           const existing = find(action.name);
           if (existing) {
             const quantity = existing.quantity + (action.quantity || 1);
-            await supabase
-              .from("products")
-              .update({
-                quantity,
-                ...(action.price != null ? { price: action.price } : {}),
-              })
-              .eq("id", existing.id);
+            const change = { quantity, ...(action.price != null ? { price: action.price } : {}) };
+            await db({ table: "products", kind: "update", id: existing.id, values: change });
+            patchOne(existing.id, change);
             existing.quantity = quantity;
           } else {
-            const { data } = await supabase
-              .from("products")
-              .insert({
-                user_id: userId,
-                name: action.name,
-                quantity: action.quantity || 1,
-                price: action.price ?? null,
-              })
-              .select("id,name,quantity,price,updated_at")
-              .single();
-            if (data) current.push(data as Product);
+            const row: Product = {
+              id: crypto.randomUUID(),
+              name: action.name,
+              quantity: action.quantity || 1,
+              price: action.price ?? null,
+              updated_at: new Date().toISOString(),
+            };
+            await db({
+              table: "products",
+              kind: "insert",
+              values: { id: row.id, user_id: userId, name: row.name, quantity: row.quantity, price: row.price },
+            });
+            patchProducts((rows) => [...rows, row].sort((a, b) => a.name.localeCompare(b.name)));
+            current.push(row);
           }
         }
 
@@ -366,12 +448,18 @@ function Index() {
           if (!existing) continue;
           const sold = Math.min(action.quantity || 1, existing.quantity);
           const quantity = Math.max(0, existing.quantity - sold);
-          await supabase.from("products").update({ quantity }).eq("id", existing.id);
-          await supabase.from("sales").insert({
-            user_id: userId,
-            product_id: existing.id,
-            platform: action.platform,
-            quantity: sold || 1,
+          await db({ table: "products", kind: "update", id: existing.id, values: { quantity } });
+          patchOne(existing.id, { quantity });
+          await db({
+            table: "sales",
+            kind: "insert",
+            values: {
+              user_id: userId,
+              product_id: existing.id,
+              platform: action.platform,
+              quantity: sold || 1,
+              sold_at: new Date().toISOString(),
+            },
           });
           existing.quantity = quantity;
           // Enviar a almacén no necesita republicar el anuncio.
@@ -386,7 +474,8 @@ function Index() {
         if (action.type === "set") {
           const existing = find(action.name);
           if (!existing) continue;
-          await supabase.from("products").update({ quantity: action.quantity }).eq("id", existing.id);
+          await db({ table: "products", kind: "update", id: existing.id, values: { quantity: action.quantity } });
+          patchOne(existing.id, { quantity: action.quantity });
           if (action.quantity === 0) await createAlert(existing, "delete", new Date());
           existing.quantity = action.quantity;
         }
@@ -394,23 +483,23 @@ function Index() {
         if (action.type === "update_price") {
           const existing = find(action.name);
           if (!existing) continue;
-          await supabase.from("products").update({ price: action.price }).eq("id", existing.id);
+          await db({ table: "products", kind: "update", id: existing.id, values: { price: action.price } });
+          patchOne(existing.id, { price: action.price });
           existing.price = action.price;
         }
 
         if (action.type === "remove") {
           const existing = find(action.name);
           if (!existing) continue;
-          await supabase.from("products").delete().eq("id", existing.id);
+          await db({ table: "products", kind: "delete", id: existing.id });
+          patchProducts((rows) => rows.filter((r) => r.id !== existing.id));
         }
       }
 
-      await queryClient.invalidateQueries({ queryKey: ["products"] });
-      await queryClient.invalidateQueries({ queryKey: ["alerts"] });
-      await queryClient.invalidateQueries({ queryKey: ["sales"] });
+      await refresh();
       void pushToSheet();
     },
-    [products, createAlert, queryClient, userId, pushToSheet],
+    [products, createAlert, userId, pushToSheet, patchOne, patchProducts, refresh],
   );
 
   const voiceMutation = useMutation({
@@ -446,6 +535,10 @@ function Index() {
 
   const toggleRecording = async () => {
     setError(null);
+    if (!recording && !isOnline()) {
+      setError("Sin internet la voz no funciona. Usa los botones o escribe la cantidad.");
+      return;
+    }
     if (recording) {
       setRecording(false);
       setBusy(true);
@@ -471,17 +564,18 @@ function Index() {
   };
 
   const markAlertDone = async (id: string) => {
-    await supabase.from("alerts").update({ done: true }).eq("id", id);
-    void queryClient.invalidateQueries({ queryKey: ["alerts"] });
+    await db({ table: "alerts", kind: "update", id, values: { done: true } });
+    queryClient.setQueryData<Alert[]>(["alerts"], (rows) => (rows ?? []).filter((a) => a.id !== id));
+    if (isOnline()) void queryClient.invalidateQueries({ queryKey: ["alerts"] });
   };
 
   const setQuantity = async (product: Product, quantity: number) => {
     const value = Math.max(0, Math.round(quantity));
     if (value === product.quantity) return;
-    await supabase.from("products").update({ quantity: value }).eq("id", product.id);
+    await db({ table: "products", kind: "update", id: product.id, values: { quantity: value } });
+    patchOne(product.id, { quantity: value });
     if (value === 0 && product.quantity > 0) await createAlert(product, "delete", new Date());
-    void queryClient.invalidateQueries({ queryKey: ["products"] });
-    void queryClient.invalidateQueries({ queryKey: ["alerts"] });
+    void refresh();
     void pushToSheet();
   };
 
@@ -495,20 +589,27 @@ function Index() {
   // Añade el producto a la lista provisional del próximo envío FBA (todavía no descuenta stock).
   const reserveForFba = async (product: Product) => {
     const existing = (reservationsQuery.data ?? []).find((r) => r.product_id === product.id);
+    const rows = reservationsQuery.data ?? [];
+    let next: Reservation[];
     if (existing) {
-      await supabase
-        .from("fba_reservations")
-        .update({ quantity: Math.min(existing.quantity + 1, product.quantity) })
-        .eq("id", existing.id);
+      const quantity = Math.min(existing.quantity + 1, product.quantity);
+      await db({ table: "fba_reservations", kind: "update", id: existing.id, values: { quantity } });
+      next = rows.map((r) => (r.id === existing.id ? { ...r, quantity } : r));
     } else {
-      await supabase.from("fba_reservations").insert({
-        user_id: userId,
+      const row = {
+        id: crypto.randomUUID(),
         product_id: product.id,
         product_name: product.name,
         quantity: 1,
-      });
+        created_at: new Date().toISOString(),
+      };
+      await db({ table: "fba_reservations", kind: "insert", values: { ...row, user_id: userId } });
+      next = [...rows, row as Reservation];
     }
-    await queryClient.invalidateQueries({ queryKey: ["fba-reservations"] });
+    queryClient.setQueryData(["fba-reservations"], next);
+    writeFbaCache(next);
+    setPending(readOutbox().length);
+    if (isOnline()) await queryClient.invalidateQueries({ queryKey: ["fba-reservations"] });
     void pushToSheet();
   };
 
@@ -519,17 +620,24 @@ function Index() {
     if (!name) return;
     const quantity = Math.max(0, Math.round(Number(newQty) || 0));
     const price = newPrice.trim() ? Number(newPrice.replace(",", ".")) : null;
-    await supabase.from("products").insert({
-      user_id: userId,
+    const row: Product = {
+      id: crypto.randomUUID(),
       name,
       quantity,
       price: Number.isFinite(price as number) ? price : null,
+      updated_at: new Date().toISOString(),
+    };
+    await db({
+      table: "products",
+      kind: "insert",
+      values: { id: row.id, user_id: userId, name, quantity, price: row.price },
     });
+    patchProducts((rows) => [...rows, row].sort((a, b) => a.name.localeCompare(b.name)));
     setNewName("");
     setNewQty("1");
     setNewPrice("");
     setShowAdd(false);
-    void queryClient.invalidateQueries({ queryKey: ["products"] });
+    void refresh();
     void pushToSheet();
   };
 
@@ -539,23 +647,35 @@ function Index() {
     setImporting(true);
     try {
       const byName = new Map(products.map((p) => [normalize(p.name), p]));
-      const toInsert: Array<{ user_id: string; name: string; quantity: number; price: number | null }> = [];
+      const toInsert: Product[] = [];
       for (const row of rows) {
         const existing = byName.get(normalize(row.name));
         if (existing) {
-          await supabase
-            .from("products")
-            .update({ quantity: row.quantity, ...(row.price != null ? { price: row.price } : {}) })
-            .eq("id", existing.id);
+          const change = { quantity: row.quantity, ...(row.price != null ? { price: row.price } : {}) };
+          await db({ table: "products", kind: "update", id: existing.id, values: change });
+          patchOne(existing.id, change);
         } else {
-          toInsert.push({ user_id: userId, name: row.name, quantity: row.quantity, price: row.price });
+          toInsert.push({
+            id: crypto.randomUUID(),
+            name: row.name,
+            quantity: row.quantity,
+            price: row.price,
+            updated_at: new Date().toISOString(),
+          });
         }
       }
-      if (toInsert.length > 0) await supabase.from("products").insert(toInsert);
+      if (toInsert.length > 0) {
+        await db({
+          table: "products",
+          kind: "insert",
+          values: toInsert.map((r) => ({ id: r.id, user_id: userId, name: r.name, quantity: r.quantity, price: r.price })),
+        });
+        patchProducts((list) => [...list, ...toInsert].sort((a, b) => a.name.localeCompare(b.name)));
+      }
       setImportText("");
       setImportDone(`Añadidos ${rows.length} productos de tu lista.`);
       setShowImport(false);
-      void queryClient.invalidateQueries({ queryKey: ["products"] });
+      void refresh();
       void pushToSheet();
     } finally {
       setImporting(false);
@@ -627,16 +747,23 @@ function Index() {
 
       <div className="-mt-3 flex items-center justify-between gap-2 text-xs text-muted-foreground">
         <p className="truncate">
-          {sheetState === "saving" && "Guardando en tu hoja de Google…"}
-          {sheetState === "syncing" && "Sincronizando con Google Sheets…"}
-          {sheetState === "pulled" && "✓ Cambios de Google Sheets aplicados"}
-          {sheetState === "ok" && "Google Sheets sincronizado"}
-          {sheetState === "error" && (
+          {!online ? (
+            <span className="font-semibold text-warning">
+              Sin conexión · {pending > 0 ? `${pending} cambios guardados en el móvil` : "trabajando en el móvil"}
+            </span>
+          ) : pending > 0 ? (
+            `Subiendo ${pending} cambios hechos sin conexión…`
+          ) : null}
+          {online && pending === 0 && sheetState === "saving" && "Guardando en tu hoja de Google…"}
+          {online && pending === 0 && sheetState === "syncing" && "Sincronizando con Google Sheets…"}
+          {online && pending === 0 && sheetState === "pulled" && "✓ Cambios de Google Sheets aplicados"}
+          {online && pending === 0 && sheetState === "ok" && "Google Sheets sincronizado"}
+          {online && pending === 0 && sheetState === "error" && (
             <span className="text-destructive">
               Error al conectar con Google Sheets
             </span>
           )}
-          {sheetState === "idle" && "Conectado a Google Sheets"}
+          {online && pending === 0 && sheetState === "idle" && "Conectado a Google Sheets"}
         </p>
         <button
           onClick={() => void pullFromGoogleSheet(true)}
