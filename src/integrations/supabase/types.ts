@@ -61,39 +61,6 @@ export type Database = {
           },
         ]
       }
-      email_sales: {
-        Row: {
-          created_at: string
-          id: string
-          message_id: string
-          platform: string
-          product_id: string | null
-          product_name: string | null
-          snippet: string | null
-          user_id: string
-        }
-        Insert: {
-          created_at?: string
-          id?: string
-          message_id: string
-          platform: string
-          product_id?: string | null
-          product_name?: string | null
-          snippet?: string | null
-          user_id: string
-        }
-        Update: {
-          created_at?: string
-          id?: string
-          message_id?: string
-          platform?: string
-          product_id?: string | null
-          product_name?: string | null
-          snippet?: string | null
-          user_id?: string
-        }
-        Relationships: []
-      }
       fba_reservations: {
         Row: {
           created_at: string
