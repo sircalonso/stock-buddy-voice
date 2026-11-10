@@ -77,13 +77,33 @@ function Historial() {
   const salesQuery = useQuery({
     queryKey: ["sales"],
     queryFn: async (): Promise<SaleRow[]> => {
-      const { data, error } = await supabase
-        .from("sales")
-        .select("id,platform,quantity,sold_at,product_id,products(name)")
-        .order("sold_at", { ascending: false });
-      if (error) throw error;
-      return (data ?? []) as unknown as SaleRow[];
+      const cached = (): SaleRow[] => {
+        try {
+          return JSON.parse(localStorage.getItem("stock-historial") ?? "[]") as SaleRow[];
+        } catch {
+          return [];
+        }
+      };
+      if (!navigator.onLine) return cached();
+      try {
+        const { data, error } = await supabase
+          .from("sales")
+          .select("id,platform,quantity,sold_at,product_id,products(name)")
+          .order("sold_at", { ascending: false });
+        if (error) throw error;
+        const rows = (data ?? []) as unknown as SaleRow[];
+        try {
+          localStorage.setItem("stock-historial", JSON.stringify(rows));
+        } catch {
+          /* lleno */
+        }
+        return rows;
+      } catch (err) {
+        if (/fetch|network|load failed/i.test((err as Error).message)) return cached();
+        throw err;
+      }
     },
+    networkMode: "always",
   });
 
   const sales = useMemo(() => salesQuery.data ?? [], [salesQuery.data]);
