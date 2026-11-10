@@ -6,4 +6,4 @@
 - [x] Buscador de productos
 - [x] Apartado de historial: ver lo vendido en Wallapop, Vinted o enviado a almacenes
 - [x] Apartado "Reservados para próximo envío FBA": botón en cada producto, lista provisional visible sin conexión, confirmar envío descuenta stock y pasa a "enviado a FBA", sincronizando con Google Sheets
-- [ ] Modo sin conexión: controlar stock offline y sincronizar con la app y la hoja al volver internet
+- [x] Modo sin conexión: controlar stock offline y sincronizar con la app y la hoja al volver internet
